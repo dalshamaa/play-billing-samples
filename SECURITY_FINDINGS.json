@@ -1,0 +1,42 @@
+{
+  "scan_metadata": {
+    "repository": "play-billing-samples",
+    "branch": "cursor/at-rest-security-review-120b",
+    "scan_date": "2026-05-06T23:04:16Z",
+    "scan_type": "at-rest-security-review"
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432",
+      "description": "The `subscription_transfer` / `subscription_transfer_v2` endpoints allow any authenticated Firebase user to forcibly reassign any valid Google Play purchase token to their own account. The `transferToUserAccount` method calls `forceRegisterToUserAccount` which overwrites the `userId` field on the purchase record without verifying that the calling user is the current owner of that subscription. In contrast, `registerToUserAccount` correctly checks for existing ownership and throws a CONFLICT error.",
+      "impact": "An attacker with a valid Firebase Auth account and knowledge of a victim's purchase token can steal the victim's subscription. The victim loses access to subscription-gated content, and the attacker gains it. This enables subscription theft across any user in the system.",
+      "verified": true,
+      "attack_path": "1. Attacker creates a Firebase Auth account (any email/phone auth).\n2. Attacker obtains a victim's `purchaseToken` (e.g., via compromised device, shared device, intercepted network traffic, or leaked logs — tokens are returned in `SubscriptionStatus` API responses).\n3. Attacker calls `subscription_transfer_v2` with their valid Firebase ID token in `X-FireIDToken` header and the victim's `purchaseToken` in the request body.\n4. Server verifies attacker's Firebase Auth (passes), then calls `transferToUserAccount` which queries Google Play to verify the token is valid (it is — it's the victim's active subscription), then calls `forceRegisterToUserAccount(purchaseToken, attackerUid)` overwriting `userId` in Firestore.\n5. Victim's subscription is now owned by attacker. Victim's `subscription_status` queries return empty. Attacker's queries return the stolen subscription. Attacker gains access to subscription-gated content.",
+      "evidence": [
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432 (transferToUserAccount - no ownership check)",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:367-376 (forceRegisterToUserAccount - blind userId overwrite)",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:382-417 (registerToUserAccount - HAS ownership check for comparison)",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:185-216 (subscription_transfer_v2 endpoint - no input validation)",
+        "ClassyTaxiServer/test/play-billing/registration.spec.ts:120-139 (test confirms cross-user transfer is by design)"
+      ],
+      "remediation": "Add an ownership verification check to `transferToUserAccount` to ensure the calling user is the current owner of the purchase before allowing transfer. Alternatively, require additional verification (e.g., proof of purchase from Google Play on the calling device, or a time-limited transfer code). Example fix:\n\n```typescript\nasync transferToUserAccount(packageName: string, product: string, purchaseToken: string, productType: ProductType, userId: string): Promise<void> {\n  try {\n    const purchase = await this.queryPurchase(packageName, product, purchaseToken, productType);\n    \n    // Verify the calling user currently owns this purchase\n    if (purchase.userId && purchase.userId !== userId) {\n      const error = new Error('Cannot transfer: purchase belongs to another user');\n      error.name = PurchaseUpdateError.CONFLICT;\n      throw error;\n    }\n    \n    await this.forceRegisterToUserAccount(purchaseToken, userId);\n  } catch (err) {\n    const libraryError = new Error(err.message);\n    libraryError.name = PurchaseUpdateError.INVALID_TOKEN;\n    throw libraryError;\n  }\n}\n```\n\nAlternatively, if cross-account transfer is a legitimate use case, implement a two-step transfer flow that requires consent from the current owner.",
+      "poc_video_notes": "PoC video not feasible: requires live Firebase project, Google Play Developer account, and real subscription purchases to demonstrate end-to-end. The vulnerability is confirmed via code tracing and the project's own test suite (registration.spec.ts:120-139) which validates that transferring a subscription from one user to another succeeds without ownership checks."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/controller/shared.ts:79-81",
+      "description": "When Firebase Auth ID token verification fails (invalid or expired token), the full JWT token string submitted by the client is reflected in the HTTP error response body and logged to Cloud Functions console. The error message format is `'Invalid ID Token: ' + idToken` which includes the complete Base64-encoded JWT. This token is then passed through `sendHttpsError()` which sends it in the response JSON `message` field.",
+      "impact": "Firebase ID tokens are valid for up to 1 hour. If an expired-but-recently-valid token triggers this error, the full token is stored in Cloud Functions logs and any monitoring/error-tracking systems ingesting those logs. An attacker with access to logs (e.g., overly permissive Cloud Console IAM, compromised logging pipeline, or a shared error-tracking dashboard) could extract still-valid tokens and impersonate users. Additionally, if responses are cached by any intermediary (CDN, reverse proxy, WAF), tokens persist in those caches.",
+      "verified": true,
+      "attack_path": "1. A legitimate user's request arrives with a recently-expired Firebase ID token (common with clock skew or token refresh race conditions).\n2. `verifyFirebaseAuthIdToken` fails token verification and throws `HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)` — the full JWT is in the error message.\n3. The error propagates to `sendHttpsError()` which sends `{status: 403, error: 'permission-denied', message: 'Invalid ID Token: eyJhbG...'}` in the HTTP response.\n4. The full JWT is now in: (a) the HTTP response body, (b) Cloud Functions execution logs via `console.error`, (c) any error-monitoring tool capturing 4xx responses.\n5. An attacker with log access extracts the token. If within the 1-hour validity window, they use it to call any authenticated endpoint as the victim user.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/shared.ts:79-81 (token included in error message)",
+        "ClassyTaxiServer/src/controller/shared.ts:132-151 (sendHttpsError sends message in response body)",
+        "ClassyTaxiServer/src/controller/shared.ts:162-164 (logAndThrowHttpsError logs to console.error)"
+      ],
+      "remediation": "Never include sensitive tokens in error messages. Replace the token reflection with a generic error:\n\n```typescript\n}).catch((error) => {\n  console.error('ID token verification failed:', error.code);\n  throw new functions.https.HttpsError('permission-denied', 'Invalid or expired ID token');\n});\n```\n\nIf debugging is needed, log only a truncated/hashed portion of the token for correlation, never the full value.",
+      "poc_video_notes": "PoC video not feasible: requires a deployed Firebase Cloud Functions instance to demonstrate the token reflection in HTTP responses. The vulnerability is confirmed by direct code reading — the full idToken variable (from request header) is string-concatenated into the HttpsError message which flows through sendHttpsError to the HTTP response body."
+    }
+  ]
+}
