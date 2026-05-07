@@ -1,0 +1,63 @@
+{
+  "scan_date": "2026-05-07T23:02:00Z",
+  "repository": "dalshamaa/play-billing-samples",
+  "scan_type": "at-rest-security-review",
+  "summary": {
+    "total_findings": 3,
+    "by_severity": {
+      "high": 2,
+      "medium": 1
+    }
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432",
+      "description": "The `subscription_transfer` and `subscription_transfer_v2` endpoints allow any authenticated Firebase user to reassign any subscription to their own account without verifying current ownership. The `transferToUserAccount` method calls `queryPurchase` (which validates the token with Google Play API) followed by `forceRegisterToUserAccount` (which directly overwrites `userId` in Firestore). Unlike `registerToUserAccount` — which checks `isRegisterable()` and rejects tokens already registered to another user with a CONFLICT error — `transferToUserAccount` performs zero ownership or authorization checks before forcibly reassigning the subscription.",
+      "impact": "Complete subscription theft. Any authenticated user who obtains another user's purchase token can hijack their subscription, gaining premium content/features while the original owner loses access. This is a direct financial impact — the attacker gets paid subscription access without paying.",
+      "verified": true,
+      "attack_path": "1. Attacker signs up for a free Firebase account (any email).\n2. Attacker obtains a victim's purchase token (from client debug logs that log tokens via `Log.d`, intercepted network traffic, the `subscription_status` API which returns tokens, or shared screenshots).\n3. Attacker calls `subscription_transfer_v2` with their own Firebase ID token in `X-FireIDToken` header and body: `{ product: \"basic_subscription\", purchaseToken: \"<victim's token>\" }`.\n4. Server validates attacker's Firebase auth — passes, they are authenticated.\n5. Server calls `transferToUserAccount` → `queryPurchase` validates the token with Google Play — passes, it's a valid purchase.\n6. `forceRegisterToUserAccount` overwrites `userId` on the Firestore purchase document to attacker's UID.\n7. Victim's entitlement check in `queryCurrentSubscriptions` no longer returns their subscription (wrong userId).\n8. Attacker now has the subscription; victim loses access.",
+      "evidence": [
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432 (transferToUserAccount — no ownership check)",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:382-417 (registerToUserAccount — has ownership checks, for comparison)",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:367-376 (forceRegisterToUserAccount — directly overwrites userId)",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:147-174 (callable transfer endpoint)",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:185-216 (HTTP transfer endpoint)",
+        "ClassyTaxiServer/src/model/SubscriptionStatus.ts:37 (purchase token exposed in API response)"
+      ],
+      "remediation": "Add ownership verification to `transferToUserAccount`. Before allowing a transfer, verify that the caller is either the current owner of the subscription or has an elevated admin role. At minimum, require the current owner's confirmation before allowing a transfer. Consider requiring a server-generated transfer code that only the current owner can obtain.\n\nExample fix in PurchasesManager.ts:\n```typescript\nasync transferToUserAccount(packageName, product, purchaseToken, productType, userId) {\n  const purchase = await this.queryPurchase(packageName, product, purchaseToken, productType);\n  // Verify the caller is the current owner\n  if (purchase.userId && purchase.userId !== userId) {\n    const error = new Error('Only the current subscription owner can initiate a transfer');\n    error.name = PurchaseUpdateError.CONFLICT;\n    throw error;\n  }\n  await this.forceRegisterToUserAccount(purchaseToken, userId);\n}\n```",
+      "poc_video_notes": "PoC video not feasible — requires a live Firebase project with active subscriptions and Google Play Developer API access to demonstrate end-to-end. The vulnerability is confirmed through static code tracing: transferToUserAccount (line 419) calls forceRegisterToUserAccount (line 425) without any ownership check, compared to registerToUserAccount (line 382) which checks isRegisterable() and userId ownership."
+    },
+    {
+      "severity": "high",
+      "location": "ClassyTaxiServer/src/controller/shared.ts:79-82",
+      "description": "When Firebase Auth ID token verification fails (expired, malformed, or belonging to a different project), the `verifyFirebaseAuthIdToken` function's catch handler throws an `HttpsError` with the full raw ID token embedded in the error message: `'Invalid ID Token: ' + idToken`. This error propagates through `sendHttpsError()` which returns it in the HTTP response body as `{ message: \"Invalid ID Token: eyJhbG...\" }`. The token is also logged via `console.error` in Cloud Functions logs when `logAndThrowHttpsError` is invoked downstream.",
+      "impact": "Bearer token material (Firebase Auth JWT) is exposed in HTTP error responses and server logs. Even expired/invalid tokens contain PII (email, name, Firebase UID) in their JWT claims. The token is visible to: (1) any network proxy, CDN, or WAF logging HTTP responses, (2) any project member with Cloud Logging `logging.viewer` IAM role, (3) monitoring/alerting systems that capture error responses. This violates the principle of never reflecting credentials in error messages.",
+      "verified": true,
+      "attack_path": "1. User's client sends a request with a Firebase ID token that has just expired (common race condition on slow networks).\n2. `firebase.auth().verifyIdToken(idToken)` rejects the token.\n3. The catch block at shared.ts:81 creates error message: `'Invalid ID Token: ' + idToken` — embedding the full JWT.\n4. Error flows to `sendHttpsError()` at shared.ts:148 which returns `{ status: 403, error: 'permission-denied', message: 'Invalid ID Token: eyJhbGciOiJSUzI1NiIs...' }` in the HTTP response body.\n5. Network infrastructure (proxies, CDNs, logging systems) captures the full JWT including PII claims (email, sub, name, auth_time).\n6. Cloud Functions logs also contain the full token via console.error, visible to anyone with log reader access.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/shared.ts:81 (token concatenated into error message: throw new functions.https.HttpsError('permission-denied', 'Invalid ID Token: ' + idToken))",
+        "ClassyTaxiServer/src/controller/shared.ts:146-150 (sendHttpsError returns error.message in HTTP response body)",
+        "ClassyTaxiServer/src/controller/shared.ts:162-164 (logAndThrowHttpsError logs via console.error)"
+      ],
+      "remediation": "Never include bearer tokens or credentials in error messages. Replace the catch block at shared.ts:79-82 with a generic error message:\n\n```typescript\n.catch((error) => {\n  throw new functions.https.HttpsError('permission-denied', 'Invalid or expired ID Token');\n});\n```",
+      "poc_video_notes": "PoC video not feasible — requires a deployed Firebase Cloud Functions instance to demonstrate the error response. The vulnerability is confirmed through direct code reading: shared.ts:81 concatenates the raw `idToken` string into the HttpsError message, and sendHttpsError at line 148 returns `error.message` in the HTTP response body."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/model/SubscriptionStatus.ts:37",
+      "description": "The `SubscriptionStatus` model includes `purchaseToken` in the API response returned by `subscription_status_v2`, `subscription_register_v2`, and `subscription_transfer_v2` endpoints. Purchase tokens are sensitive billing credentials — when combined with the transfer endpoint vulnerability (Finding #1), any leaked purchase token enables complete subscription hijacking. The Android clients also log purchase tokens to logcat via `Log.d` in both Kotlin and Java variants.",
+      "impact": "Purchase tokens leaked through API responses, client-side logging, and unencrypted local storage provide the exact material needed to exploit the subscription transfer vulnerability (Finding #1). A single leaked token enables subscription theft. Token exposure vectors include: API response inspection, client-side logcat output, Room database files on-device, and network traffic captures.",
+      "verified": true,
+      "attack_path": "1. Attacker captures a victim's purchase token via one of several channels:\n   - Network traffic interception (token appears in `subscription_status_v2` JSON response)\n   - ADB logcat on shared/compromised device (token logged at `MainActivity.kt:144` / `MainActivity.java:173`)\n   - Room database extraction from unencrypted `subscriptions-db` on device\n2. Attacker uses the captured token with `subscription_transfer_v2` to hijack the subscription (see Finding #1).",
+      "evidence": [
+        "ClassyTaxiServer/src/model/SubscriptionStatus.ts:37 (this.purchaseToken = subcriptionPurchase.purchaseToken)",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:280 (subscriptionStatusList returned with tokens)",
+        "ClassyTaxiAppKotlin/app/src/main/java/com/example/subscriptions/ui/MainActivity.kt:144 (Log.d with token)",
+        "ClassyTaxiJava/app/src/main/java/com/sample/android/classytaxijava/ui/MainActivity.java:173 (Log.d with token)"
+      ],
+      "remediation": "1. **Server**: Remove `purchaseToken` from `SubscriptionStatus` API responses. If the client needs to reference a purchase, use a server-side opaque identifier instead.\n2. **Client**: Remove or redact purchase tokens from `Log.d` calls. Use `Log.d(TAG, \"Register purchase with product: $product\")` without the token.\n3. **Client storage**: Consider encrypting the Room database with SQLCipher if purchase tokens must be stored locally.",
+      "poc_video_notes": "PoC video not feasible — requires access to a running instance with active subscriptions. The exposure is confirmed through code reading: SubscriptionStatus constructor at line 37 copies purchaseToken, and the status API at subscription.ts:280 returns the full SubscriptionStatus list to clients."
+    }
+  ]
+}
