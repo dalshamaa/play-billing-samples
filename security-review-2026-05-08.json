@@ -1,0 +1,66 @@
+{
+  "scan_context": {
+    "repository": "dalshamaa/play-billing-samples",
+    "branch": "cursor/at-rest-security-review-9808",
+    "base_branch": "main",
+    "scan_date": "2026-05-08T23:04:19.807Z",
+    "scan_type": "at-rest-nightly-cron"
+  },
+  "summary": {
+    "high": 1,
+    "medium": 2,
+    "total": 3
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "ClassyTaxiServer/src/controller/shared.ts:79-82",
+      "description": "Firebase Auth ID Token is concatenated into error messages when `verifyIdToken()` fails. The raw token value is included in the `HttpsError` message (`'Invalid ID Token: ' + idToken`), which is then returned in HTTP error responses via `sendHttpsError()` and logged to Cloud Functions console. While the caller already possesses the token (they sent it), the leak exposes the credential to intermediate proxies, API gateway logs, error monitoring systems (Sentry, Cloud Error Reporting), and Cloud Logging infrastructure where it persists beyond the token's lifetime.",
+      "impact": "Sensitive authentication credential (Firebase ID Token) is exposed in HTTP response bodies and persisted in server-side logging infrastructure. Anyone with access to Cloud Functions logs, error monitoring dashboards, or intermediate proxy/CDN logs can extract user tokens. Combined with the `acknowledge_purchase` endpoint's missing error handler (Finding 3), invalid tokens are logged as unhandled promise rejections by the Cloud Functions runtime, guaranteeing persistent log entries containing credential material.",
+      "verified": true,
+      "attack_path": "1. User calls any v2 HTTP endpoint (e.g. `subscription_register_v2`, `content_basic_v2`) with a Firebase ID token in the `X-FireIDToken` header.\n2. If `firebase.auth().verifyIdToken()` fails (expired token, clock skew, Firebase outage), the catch block at `shared.ts:79-82` throws `HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)`.\n3. The calling endpoint's `.catch()` invokes `sendHttpsError(error, response)` which sends `{ status: 403, error: 'permission-denied', message: 'Invalid ID Token: <raw-token-value>' }` in the HTTP response.\n4. The raw token is now in: (a) the HTTP response body visible to any network intermediary logging responses, (b) Cloud Functions error logs if the error is caught by `logAndThrowHttpsError`, and (c) for the `acknowledge_purchase` endpoint which lacks `.catch()`, as an unhandled rejection logged by the Cloud Functions runtime.\n5. An attacker with access to any of these log sinks can extract token material for analysis or replay during the token's validity window.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/shared.ts:81 — `throw new functions.https.HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)`",
+        "ClassyTaxiServer/src/controller/shared.ts:145-150 — `sendHttpsError` includes `error.message` (containing the token) in the HTTP response body",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:105-107 — `.catch((error) => { sendHttpsError(error, response); })` propagates the token-laden error to the client",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:117-142 — `acknowledge_purchase` lacks `.catch()`, causing token-containing errors to become unhandled rejections"
+      ],
+      "remediation": "Remove the raw token from error messages. Replace `shared.ts:81` with a generic message:\n\n```typescript\n// Before (INSECURE):\nthrow new functions.https.HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)\n\n// After (SECURE):\nthrow new functions.https.HttpsError('permission-denied', 'Firebase ID Token verification failed')\n```\n\nAdditionally, add `.catch()` to the `acknowledge_purchase` endpoint to match all other v2 endpoints, and audit all `console.log`/`console.error` calls to ensure no sensitive tokens are logged.",
+      "poc_video_notes": "PoC video is not feasible for this finding. Demonstrating the leak requires a deployed Firebase Cloud Functions instance with valid Firebase Auth configuration. The vulnerability can be verified by reading the source code: the string concatenation at shared.ts:81 is unambiguous, and tracing the error through sendHttpsError confirms the token reaches the HTTP response body."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432",
+      "description": "The `subscription_transfer` (callable) and `subscription_transfer_v2` (HTTP) endpoints allow any authenticated Firebase user to forcibly transfer any valid subscription purchase to their own account. The `transferToUserAccount` method in `PurchasesManager.ts` skips ownership verification — unlike `registerToUserAccount` which checks for existing ownership and returns CONFLICT, `transferToUserAccount` directly calls `forceRegisterToUserAccount` to overwrite the `userId` field. This is compounded by extensive server-side logging of purchase tokens in plain text across multiple files.",
+      "impact": "Any user who can authenticate with Firebase Auth (self-registration is typically enabled) and obtain a valid purchase token can steal another user's subscription. The victim loses their subscription entitlement, and the attacker gains it. Purchase tokens are logged in plain text in Cloud Functions logs (`PurchasesManager.ts:236/297`, `subscription.ts:260`, `UserManager.ts:67`), making them accessible to anyone with log access.",
+      "verified": true,
+      "attack_path": "1. Attacker creates a Firebase Auth account (self-registration is the default Firebase Auth behavior).\n2. Attacker obtains a victim's purchase token from one of: (a) Cloud Functions logs where tokens are logged in plain text (`console.log('Disabling purchase token = ', purchaseToken)` at PurchasesManager.ts:236/297, `console.log('Received realtime notification: ', developerNotification)` at subscription.ts:260 which includes the full notification with purchaseToken, `console.log('Updating cached purchase record for token = ', purchase.purchaseToken)` at UserManager.ts:67), or (b) network interception.\n3. Attacker calls `subscription_transfer_v2` with their Firebase ID token and the victim's purchase token.\n4. `PurchasesManager.transferToUserAccount` queries the Play API (validates the token is real), then immediately calls `forceRegisterToUserAccount` which overwrites the `userId` in Firestore to the attacker's UID — no ownership check.\n5. Attacker now has the victim's subscription entitlement; victim loses access.",
+      "evidence": [
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432 — `transferToUserAccount` calls `forceRegisterToUserAccount` without ownership check",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:367-376 — `forceRegisterToUserAccount` directly updates `userId` in Firestore",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:382-417 — `registerToUserAccount` (for comparison) checks `purchase.userId` and returns CONFLICT if already owned",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:236 — Purchase tokens logged in plain text",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:260 — Developer notifications (containing tokens) logged in plain text",
+        "ClassyTaxiServer/src/play-billing/UserManager.ts:67 — Purchase tokens logged during cache refresh"
+      ],
+      "remediation": "Add ownership verification to `transferToUserAccount`. At minimum, require the caller to prove they own the purchase (e.g., verify the current `userId` matches the caller, or require a separate authorization step). Also, stop logging purchase tokens in plain text — either omit them or mask/hash them:\n\n```typescript\n// Add ownership check to transferToUserAccount:\nasync transferToUserAccount(packageName, product, purchaseToken, productType, userId) {\n  const purchase = await this.queryPurchase(packageName, product, purchaseToken, productType);\n  \n  // Verify the caller is the current owner or the purchase is unregistered\n  if (purchase.userId && purchase.userId !== userId && purchase.userId !== REPLACED_PURCHASE_USERID_PLACEHOLDER) {\n    const err = new Error('Transfer requires current ownership');\n    err.name = PurchaseUpdateError.CONFLICT;\n    throw err;\n  }\n  \n  await this.forceRegisterToUserAccount(purchaseToken, userId);\n}\n```\n\nFor logging, mask tokens: `console.log('Disabling purchase token = ', purchaseToken.substring(0, 8) + '...')`",
+      "poc_video_notes": "PoC video is not feasible. Demonstrating the exploit requires a deployed Firebase Cloud Functions instance with active Play Billing integration and real subscription purchases. The vulnerability is verified by code-level analysis: PurchasesManager.ts:419-432 shows transferToUserAccount unconditionally overwrites userId without checking existing ownership."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/controller/functions/subscription.ts:117-142",
+      "description": "The `acknowledge_purchase` HTTP endpoint is missing the `.catch()` error handler that all other v2 endpoints have. When `verifyFirebaseAuthIdToken` rejects (invalid/expired token), the resulting `HttpsError` — which contains the raw Firebase ID token in its message (see Finding 1) — becomes an unhandled promise rejection. Cloud Functions runtime logs unhandled rejections to Cloud Logging and may crash the function instance.",
+      "impact": "Authentication failures on this endpoint cause: (1) the function to hang without sending a response to the client (potential DoS through connection exhaustion), (2) unhandled rejection errors containing the raw Firebase ID token to be logged by Cloud Functions runtime (amplifying the credential leak from Finding 1), and (3) potential function instance crashes leading to cold starts and degraded performance for subsequent requests.",
+      "verified": true,
+      "attack_path": "1. Attacker (or any client) sends a request to the `acknowledge_purchase` endpoint with an invalid/expired Firebase ID token in the `X-FireIDToken` header.\n2. `verifyFirebaseAuthIdToken` rejects with `HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)`.\n3. Unlike all other v2 endpoints which have `.catch((error) => { sendHttpsError(error, response); })`, `acknowledge_purchase` has no `.catch()` — compare line 142 (no catch) with `subscription_register_v2` at line 105-107 (has catch).\n4. The rejection propagates as an unhandled promise rejection in the Cloud Functions runtime.\n5. The function never sends an HTTP response; the client connection hangs until timeout.\n6. Cloud Functions runtime logs the unhandled rejection including the full error message containing the raw token.\n7. Repeated requests can exhaust the function's connection pool.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:117-142 — `acknowledge_purchase` promise chain ends at `.then()` with no `.catch()`",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:105-107 — `subscription_register_v2` (for comparison) has `.catch((error: functions.https.HttpsError) => { sendHttpsError(error, response); })`",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:213-215 — `subscription_transfer_v2` also has the `.catch()` pattern",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:248-250 — `subscription_status_v2` also has the `.catch()` pattern"
+      ],
+      "remediation": "Add the standard `.catch()` handler to `acknowledge_purchase`, matching all other v2 endpoints:\n\n```typescript\nexport const acknowledge_purchase = functions.https.onRequest(async (request, response) => {\n  console.log('acknowledge_purchase called server side');\n  return verifyFirebaseAuthIdToken(request, response)\n  .then(async (decodedToken) => {\n    // ... existing logic ...\n  })\n  .catch((error: functions.https.HttpsError) => {\n    sendHttpsError(error, response);\n  })\n})\n```",
+      "poc_video_notes": "PoC video is not feasible without a deployed Firebase Cloud Functions instance. The missing .catch() is trivially verifiable by comparing acknowledge_purchase (lines 117-142) with any other v2 endpoint in the same file — all others end with .catch((error) => sendHttpsError(error, response))."
+    }
+  ]
+}
