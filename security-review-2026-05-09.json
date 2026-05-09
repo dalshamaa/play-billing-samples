@@ -1,0 +1,65 @@
+{
+  "scan_metadata": {
+    "repository": "play-billing-samples",
+    "branch": "cursor/codebase-security-review-009b",
+    "scan_date": "2026-05-09T23:03:00Z",
+    "scan_type": "at-rest codebase review (scheduled)"
+  },
+  "summary": {
+    "total_findings": 3,
+    "by_severity": {
+      "critical": 0,
+      "high": 1,
+      "medium": 2
+    }
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432",
+      "description": "**Subscription Transfer IDOR / Authorization Bypass**: The `transferToUserAccount` method performs no ownership verification before reassigning a subscription to a new user. Unlike `registerToUserAccount` (which checks for conflicts and rejects if the purchase is already owned by another user), `transferToUserAccount` simply calls `queryPurchase` (which only validates the token against Play API) and then directly calls `forceRegisterToUserAccount` to overwrite the `userId` in Firestore. This allows any authenticated user who knows a victim's purchase token to steal their active subscription.",
+      "impact": "Any authenticated user can steal another user's active subscription by providing their purchase token to the `subscription_transfer` or `subscription_transfer_v2` endpoint. The victim loses their paid entitlement, and the attacker gains access to premium/basic content. This is a direct financial impact on users and a broken access control vulnerability.",
+      "verified": true,
+      "attack_path": "1. Attacker creates a Firebase Auth account and authenticates.\n2. Attacker obtains a victim's purchase token. Purchase tokens are exposed in `subscription_status` API responses (SubscriptionStatus.ts:37), stored in the client's Room database, and may be visible in device logs.\n3. Attacker calls `subscription_transfer_v2` HTTP endpoint with headers `X-FireIDToken: <attacker's token>` and body `{\"product\": \"<product_id>\", \"purchaseToken\": \"<victim's_token>\"}`.\n4. Server validates the attacker's Firebase auth (passes), then calls `transferToUserAccount` which validates the purchase token against Play API (it's a real valid token, so passes).\n5. `forceRegisterToUserAccount` overwrites the `userId` on the purchase record in Firestore to the attacker's UID.\n6. Victim's `subscription_status` calls no longer return the subscription. Attacker's calls return it. Victim loses content access.",
+      "evidence": [
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:419-432 — transferToUserAccount has no ownership check",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:367-376 — forceRegisterToUserAccount directly overwrites userId",
+        "ClassyTaxiServer/src/play-billing/PurchasesManager.ts:382-417 — registerToUserAccount DOES check ownership (contrast)",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:147-174 — subscription_transfer callable exposes transferToUserAccount",
+        "ClassyTaxiServer/src/controller/functions/subscription.ts:185-216 — subscription_transfer_v2 HTTP exposes transferToUserAccount",
+        "ClassyTaxiServer/src/model/SubscriptionStatus.ts:37 — purchaseToken included in API response to clients",
+        "ClassyTaxiServer/test/play-billing/registration.spec.ts:120-139 — Test confirms cross-user transfer works without ownership check"
+      ],
+      "remediation": "Add ownership verification to `transferToUserAccount` before reassigning the purchase. Options:\n\n1. **Verify current ownership**: Check that the calling user is the current owner of the purchase before allowing transfer. This prevents unauthorized users from initiating transfers.\n\n```typescript\nasync transferToUserAccount(packageName, product, purchaseToken, productType, userId) {\n  const purchase = await this.queryPurchase(packageName, product, purchaseToken, productType);\n  \n  // Verify the caller owns this purchase\n  if (purchase.userId && purchase.userId !== userId) {\n    const err = new Error('Purchase belongs to another user');\n    err.name = PurchaseUpdateError.CONFLICT;\n    throw err;\n  }\n  \n  await this.forceRegisterToUserAccount(purchaseToken, userId);\n}\n```\n\n2. **Remove the transfer endpoint entirely**: If cross-user transfer is not a required feature, remove `subscription_transfer` and `subscription_transfer_v2` from the exported functions.\n\n3. **Implement a transfer approval flow**: Require the current owner to approve the transfer before it executes.",
+      "poc_video_notes": "PoC video not feasible: exploit requires a live Firebase project with Play Billing configured and real subscription purchases. The vulnerability is confirmed through code tracing and the existing test suite (registration.spec.ts:120-139) which demonstrates the exact attack pattern."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/controller/shared.ts:79-82",
+      "description": "**Firebase Auth ID Token Reflected in Error Response**: When `verifyFirebaseAuthIdToken` fails to verify a Firebase ID token, the full raw JWT is included in the `HttpsError` message (`'Invalid ID Token: ' + idToken`). This error message is returned to the client in the HTTP response body via `sendHttpsError` and also logged to Cloud Functions logs. While the caller already sent the token, the reflection creates exposure through server-side log aggregation, monitoring systems, and error-tracking services that may store or forward the full response body.",
+      "impact": "Sensitive JWT tokens (containing user UID, email, auth provider, and expiration claims) appear in plaintext in server logs and error responses. These tokens could be harvested from log aggregation systems (Stackdriver, Datadog, etc.) by anyone with log access. Even expired tokens expose user identity information useful for account enumeration.",
+      "verified": true,
+      "attack_path": "1. Any client sends a request to a v2 HTTP endpoint with an expired/invalid Firebase ID token in the `X-FireIDToken` header.\n2. `verifyFirebaseAuthIdToken` calls `firebase.auth().verifyIdToken(idToken)` which rejects.\n3. The `.catch` handler at shared.ts:79-82 constructs error: `'Invalid ID Token: ' + idToken` containing the full raw JWT.\n4. This `HttpsError` propagates to `sendHttpsError` in the v2 endpoints (e.g., subscription.ts:105-107), which sends `{status: 403, error: 'permission-denied', message: 'Invalid ID Token: eyJhbGci...'}` in the HTTP response body.\n5. The same error message is logged to Cloud Functions logs via `console.error` in `logAndThrowHttpsError` if the error propagates through other error handlers.\n6. Anyone with access to server logs can extract the JWT tokens and decode the user claims.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/shared.ts:79-82 — Raw ID token concatenated into error message",
+        "ClassyTaxiServer/src/controller/shared.ts:145-150 — sendHttpsError returns error.message in HTTP response body"
+      ],
+      "remediation": "Remove the raw token from the error message. Replace:\n\n```typescript\n}).catch((error) => {\n  throw new functions.https.HttpsError('permission-denied', 'Invalid ID Token: ' + idToken)\n});\n```\n\nWith:\n\n```typescript\n}).catch((error) => {\n  console.error('ID token verification failed:', error.message);\n  throw new functions.https.HttpsError('permission-denied', 'Invalid or expired authentication token');\n});\n```",
+      "poc_video_notes": "PoC video not feasible: requires a deployed Firebase Cloud Functions instance to demonstrate the token reflection in the HTTP response."
+    },
+    {
+      "severity": "medium",
+      "location": "ClassyTaxiServer/src/controller/shared.ts:118-123",
+      "description": "**Unresolvable Promise in `verifyInstanceIdTokenV2` Enables Function-Level DoS**: The `verifyInstanceIdTokenV2` function has a bug in its `else` branch (when no `instanceId` is provided or the value is not a string). It creates a `new Promise` but uses `return false` inside the executor, which does NOT resolve or reject the promise. The `return` statement in a Promise executor simply exits the executor function; the promise remains in a permanently pending state. Any caller that `await`s this function will hang indefinitely until the Cloud Functions timeout (default 60 seconds).",
+      "impact": "An attacker with a valid Firebase Auth token can cause the `instanceId_register_v2` and `instanceId_unregister_v2` Cloud Function instances to hang for up to 60 seconds per request by omitting the `instanceId` field from the request body. At scale, this exhausts the Cloud Functions concurrent execution limit, causing denial of service for all function invocations in the project (including legitimate subscription and content operations).",
+      "verified": true,
+      "attack_path": "1. Attacker authenticates with Firebase Auth and obtains a valid ID token.\n2. Attacker sends HTTP POST to `instanceId_register_v2` with header `X-FireIDToken: <valid_token>` and body `{}` (no `instanceId` field).\n3. `verifyFirebaseAuthIdToken` succeeds (valid token).\n4. `verifyInstanceIdTokenV2` is called. Since `request.body.instanceId` is `undefined`, the `else` branch executes.\n5. `new Promise((resolve, reject) => { return false; })` creates a promise that never resolves.\n6. `await verifyInstanceIdTokenV2(...)` in `instance_id.ts:47` hangs indefinitely.\n7. The Cloud Function instance is consumed until the 60-second timeout.\n8. Attacker repeats, exhausting the project's concurrent function execution limit.\n9. Legitimate requests to all Cloud Functions (subscription_status, content_basic, etc.) in the same project are queued or rejected.",
+      "evidence": [
+        "ClassyTaxiServer/src/controller/shared.ts:118-123 — Promise with `return false` instead of `resolve(false)`",
+        "ClassyTaxiServer/src/controller/functions/instance_id.ts:44-59 — instanceId_register_v2 awaits the broken function",
+        "ClassyTaxiServer/src/controller/functions/instance_id.ts:82-98 — instanceId_unregister_v2 awaits the broken function"
+      ],
+      "remediation": "Fix the promise to properly resolve:\n\n```typescript\n} else {\n  console.log('No Instance Id specified');\n  return Promise.resolve(false);\n}\n```\n\nOr equivalently:\n\n```typescript\n} else {\n  console.log('No Instance Id specified');\n  return new Promise<boolean>((resolve) => {\n    resolve(false);\n  });\n}\n```"
+    }
+  ]
+}
